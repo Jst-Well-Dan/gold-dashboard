@@ -28,25 +28,13 @@ a { color: inherit; }
 .num { font-variant-numeric: tabular-nums; font-feature-settings: "tnum"; }
 
 /* ------------------------------------------------------------------ 头图 */
-/* 金箔头图：深色带底色用 --band，金箔光晕用 --brand-f。深色档下 --band 更深，
-   头图因此自动理下去，不用另写一套。 */
+/* 黑金带：整块平涂 --band，不加渐变、不加纹理（主题规则：靠墨线分栏，不靠光晕）。
+   深色档下 --band 自动更深，不用另写一套。底边一条 --band-line 与顶栏同形。 */
 .banner {
   position: relative;
-  overflow: hidden;
   color: var(--band-ink);
-  background:
-    radial-gradient(900px 420px at 82% -10%, color-mix(in oklch, var(--brand-f) 24%, transparent), transparent 62%),
-    radial-gradient(600px 300px at 12% 120%, color-mix(in oklch, var(--brand-f) 12%, transparent), transparent 70%),
-    linear-gradient(135deg, var(--band) 0%, color-mix(in oklch, var(--band) 88%, var(--line-strong)) 55%, color-mix(in oklch, var(--band) 74%, var(--line-strong)) 100%);
-}
-
-.banner::after {
-  content: "";
-  position: absolute;
-  inset: 0;
-  background-image: linear-gradient(color-mix(in oklch, var(--band-ink) 3%, transparent) 1px, transparent 1px);
-  background-size: 100% 34px;
-  pointer-events: none;
+  background: var(--band);
+  border-bottom: 1px solid var(--band-line);
 }
 
 .banner .wrap { position: relative; z-index: 1; padding-top: 46px; padding-bottom: 34px; }

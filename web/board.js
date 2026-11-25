@@ -765,8 +765,8 @@
       const o = baseOption({
         series: [lineSeries('人民币金价', pts, {
           data: timeData(pts),
-          itemStyle: { color: C.teal },
-          areaStyle: { color: { type: 'linear', x: 0, y: 0, x2: 0, y2: 1, colorStops: [{ offset: 0, color: alpha(C.teal, .20) }, { offset: 1, color: alpha(C.teal, 0) }] } },
+          itemStyle: { color: C.ochre },
+          areaStyle: { color: { type: 'linear', x: 0, y: 0, x2: 0, y2: 1, colorStops: [{ offset: 0, color: alpha(C.ochre, .20) }, { offset: 1, color: alpha(C.ochre, 0) }] } },
         })],
         log: true, time: true, unit: ' 元/克', legend: false,
         rankValues: [pts.map((p) => p[1])],

@@ -404,7 +404,7 @@ def build_cards(f: dict[str, pd.Series], d: dict[str, pd.Series]) -> dict[str, l
             date=s.index[-1].strftime("%Y-%m-%d"),
             changes=change_windows(s, spec["freq"], is_rate),
             pct={k: (None if (v := percentile(s, day)) is None else round(v, 1))
-                 for k, day in (("1y", 365), ("3y", 1095), ("10y", 3650))},
+                 for k, day in (("1y", 365), ("3y", 1095), ("5y", 1825), ("10y", 3650))},
             hist=hist_points(s),
             bands=band_stats(s) if sid in BAND_CARD_IDS else None,
         )
@@ -624,15 +624,17 @@ def build_states(f: dict[str, pd.Series], d: dict[str, pd.Series],
 
     # ---------------- 市场层：波动率、趋势、投机仓位（不含 ETF 价格与资金流）
     pts = []
+    # 分位统一用近 5 年窗口：1 年太窄，在波动率抬升期会系统性偏高、对单次事件过度敏感；
+    # 10 年又会把 2008/2020 的极端值混进来，摊薄了「现在算不算高」这个判断。
     cot = card("GOLD_COT")
     if cot and cot.get("cot"):
-        p1y = cot["pct"]["1y"]
+        p5y = cot["pct"].get("5y")
         pts.append(dict(label="投机净多", value=f"{cot['cot']['mm_net']:,} 手",
-                        tone="warn" if (p1y or 0) > 80 else ("good" if (p1y or 0) < 25 else "neutral"),
-                        text=(f"处于近 1 年 {p1y:.0f}% 分位，多头拥挤度偏高，回撤风险上升"
-                              if (p1y or 0) > 80 else
-                              f"处于近 1 年 {p1y:.0f}% 分位，投机头寸偏低，反向支撑" if (p1y or 0) < 25
-                              else f"处于近 1 年 {p1y:.0f}% 分位，投机头寸中性")))
+                        tone="warn" if (p5y or 0) > 80 else ("good" if (p5y or 0) < 25 else "neutral"),
+                        text=(f"处于近 5 年 {p5y:.0f}% 分位，多头拥挤度偏高，回撤风险上升"
+                              if (p5y or 0) > 80 else
+                              f"处于近 5 年 {p5y:.0f}% 分位，投机头寸偏低，反向支撑" if (p5y or 0) < 25
+                              else f"处于近 5 年 {p5y:.0f}% 分位，投机头寸中性")))
     ma = card("GOLD_MA")
     if ma and ma.get("ma_state") is not None:
         st = ma["ma_state"]
@@ -642,16 +644,20 @@ def build_states(f: dict[str, pd.Series], d: dict[str, pd.Series],
                         text=f"金价站在 {st}/3 条均线之上（20/60/200 日）"))
     gvz = gv("GVZCLS")
     if gvz is not None:
+        pc = (card("GVZCLS") or {}).get("pct", {}).get("5y")
+        pcs = f"近 5 年 {pc:.0f}% 分位，" if pc is not None else ""
         pts.append(dict(label="黄金波动率", value=f"{gvz:.1f}",
-                        tone="warn" if gvz > 25 else "neutral",
-                        text=("突破 25，需警惕短期剧烈波动" if gvz > 25
-                              else "处于低波动区间，低波动期后常伴随方向性突破")))
+                        tone="warn" if (pc or 0) > 80 or gvz > 25 else "neutral",
+                        text=(pcs + ("突破 25，需警惕短期剧烈波动" if gvz > 25
+                                     else "处于低波动区间，低波动期后常伴随方向性突破"))))
     vix = gv("VIXCLS")
     if vix is not None:
+        pc = (card("VIXCLS") or {}).get("pct", {}).get("5y")
+        pcs = f"近 5 年 {pc:.0f}% 分位，" if pc is not None else ""
         pts.append(dict(label="股市恐慌 VIX", value=f"{vix:.1f}",
-                        tone="warn" if vix > 25 else "neutral",
-                        text=("股市恐慌升温，金价方向不定：恐慌中黄金可能被抛售换现金，也可能受避险买入"
-                              if vix > 25 else "股市平静，对金价的方向信号不强")))
+                        tone="warn" if (pc or 0) > 80 or vix > 25 else "neutral",
+                        text=(pcs + ("股市恐慌升温，金价方向不定：恐慌中黄金可能被抛售换现金，也可能受避险买入"
+                                     if vix > 25 else "股市平静，对金价的方向信号不强"))))
     states["market"] = dict(verdict="观察", points=pts)
 
     # ---------------- 官方市场（价格本身的状态：位置 + 动量 + 股票资金验证）
@@ -1290,6 +1296,34 @@ def main() -> None:
             hero["drivers"].append(dict(label=show_label, value=p["value"],
                                           tone=p.get("tone", "neutral"),
                                           date=p.get("date", ""), anchor=anchor))
+
+    # ---------------- 头图第四卡：市场层速览（报「相对位置」，不报点位）
+    # 每天打开页面要先回答的是「仓位、趋势、波动率现在在历史里算高还是低」，
+    # 所以这一卡只给分位与偏离度；原始数值与走势图在下面的市场层板块里。
+    # 分位统一取近 5 年（口径与上面市场层状态条完全一致）。
+    _all_cards = {c["id"]: c for lst in cards.values() for c in lst}
+
+    def _p5(cid: str) -> float | None:
+        return (_all_cards.get(cid) or {}).get("pct", {}).get("5y")
+
+    _mp = []
+    _cot = _all_cards.get("GOLD_COT")
+    if _cot and (_p := _p5("GOLD_COT")) is not None:
+        _mp.append(dict(label="投机净多分位", value=f"{_p:.0f}%", date=_cot["date"],
+                        tone="warn" if _p > 80 else ("good" if _p < 25 else "neutral")))
+    _ma = f.get("_gold_ma")
+    if _ma is not None and len(_ma):
+        _gap = float(_ma["p"].iloc[-1] / _ma["ma200"].iloc[-1] * 100 - 100)
+        _mp.append(dict(label="均线偏离度", value=f"{_gap:+.1f}%",
+                        date=_ma.index[-1].strftime("%Y-%m-%d"),
+                        tone="bad" if _gap <= -10 else ("warn" if _gap >= 15 else "neutral")))
+    for _cid, _lab in (("VIXCLS", "美股波动率分位"), ("GVZCLS", "黄金波动率分位")):
+        _p = _p5(_cid)
+        if _p is not None:
+            _mp.append(dict(label=_lab, value=f"{_p:.0f}%", date=_all_cards[_cid]["date"],
+                            tone="warn" if _p > 80 else "neutral"))
+    hero["market"] = dict(anchor="#market", window="近 5 年",
+                          verdict=states.get("market", {}).get("verdict", "—"), points=_mp)
 
     # ---------------- 头图综合信号条：六个板块的 verdict 汇总
     # tone 口径与前端 verdictTone() 保持一致（good=偏多/红，bad=偏空/绿）

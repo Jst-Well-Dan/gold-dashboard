@@ -63,9 +63,10 @@ h1 {
 
 .hero-stats {
   display: grid;
-  /* 固定 3 列：不能用 auto-fit——下面的信号条 grid-column:1/-1 会占住所有轨道，
-     导致 auto-fit 无法塌缩空轨道，卡片行右侧就会剩下一大块空白 */
-  grid-template-columns: repeat(3, 1fr);
+  /* 固定 4 列：不能用 auto-fit——下面的信号条 grid-column:1/-1 会占住所有轨道，
+     导致 auto-fit 无法塌缩空轨道，卡片行右侧就会剩下一大块空白。
+     4 卡 = 国际金价 / 人民币金价 / 核心驱动 / 市场层速览（日常查看最快看到的一格） */
+  grid-template-columns: repeat(4, 1fr);
   gap: 1px;
   margin-top: 30px;
   background: var(--band-line);
@@ -412,6 +413,11 @@ footer li { margin-bottom: 5px; }
 }
 
 /* ------------------------------------------------------------------ 响应 */
+@media (max-width: 1160px) {
+  /* 4 张头图卡在这个宽度以下已经挤不下，先降到 2×2，再窄才转单列 */
+  .hero-stats { grid-template-columns: repeat(2, 1fr); }
+}
+
 @media (max-width: 900px) {
   .nav .right { display: none; }
   .nav a.gh { margin-left: 4px; }

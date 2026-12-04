@@ -172,6 +172,21 @@
           <div class="meta">${tension}</div>
         </div>`);
     }
+    if (h.market && h.market.points && h.market.points.length) {
+      const tones = { good: C.up, bad: C.down, warn: C.goldBright, neutral: C.bandInk };
+      const rows = h.market.points
+        .map((p) => `<a class="driver-row" href="${h.market.anchor || '#market'}"><span>${p.label}</span>` +
+          `<b style="color:${tones[p.tone] || tones.neutral}">${p.value}` +
+          `${p.date ? `<i>· ${p.date.slice(5)}</i>` : ''}</b></a>`)
+        .join('');
+      /* 第四卡：市场层速览。只报相对位置（分位 / 偏离度），原始数值与走势图在下面的市场层板块 */
+      cards.push(`
+        <div class="hero-stat">
+          <div class="label"><span>市场层速览</span><span class="pill flat">${h.market.verdict || '观察'}</span></div>
+          <div class="driver-rows">${rows}</div>
+          <div class="meta">分位取${h.market.window || '近 5 年'}窗口 · 均线为 200 日偏离</div>
+        </div>`);
+    }
     if (h.outlook && h.outlook.items && h.outlook.items.length) {
       const pillCls = { good: 'up', bad: 'down', warn: 'warn', neutral: 'flat' };
       const pills = h.outlook.items

@@ -14,8 +14,10 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import re
 import time
+from email.utils import parsedate_to_datetime
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import quote
@@ -25,16 +27,152 @@ import pandas as pd
 from config import EXTRA_FRED, SERIES
 from manifest import Ledger
 from util import (MANUAL, RAW, curl_text, get, json_write, log, parse_fred_csv,
-                  save_text, write_series_csv)
+                  save_text, session, validate_fred_frame, write_series_csv)
 
 FRED_IDS = sorted({s["src"][1] for s in SERIES if s.get("src") and s["src"][0] == "fred"} | set(EXTRA_FRED))
 YAHOO_SYMS = sorted({s["src"][1] for s in SERIES if s.get("src") and s["src"][0] == "yahoo"})
 
 
 # --------------------------------------------------------------------- FRED
+# 通道优先级：环境变量 FRED_API_KEY 非空时优先官方 API
+#（api.stlouisfed.org），失败回退公开 fredgraph CSV；无密钥时只走 CSV
+# 兼容路径（不冒充已启用 API）。密钥只经请求 params 发送，任何日志/台账
+# 文案都不包含它（_sanitize 再兜一层替换）。
+FRED_API_URL = "https://api.stlouisfed.org/fred/series/observations"
+_FRED_ATTEMPTS = 3
+_FRED_BACKOFF = (2.0, 5.0)  # 第 1/2 次失败后的等待秒数；限流时取 Retry-After 与之较大者
+_FRED_WAIT_BUDGET = 60.0  # 单序列本轮总等待预算（秒）：Retry-After 超过剩余预算则延后到下一轮，不提前重试、不在本轮睡眠苦等
+
+
+def _parse_retry_after(value, now=None) -> float:
+    """Retry-After 可为秒数或 HTTP 日期（RFC 7231，如 'Wed, 23 Dec 2026 05:10:00 GMT'）。
+
+    返回距 now（默认当前 UTC）的秒数，过去的日期与不可解析值按 0 处理
+    （上层退避仍生效）。"""
+    if value is None:
+        return 0.0
+    s = str(value).strip()
+    if not s:
+        return 0.0
+    try:
+        return max(float(s), 0.0)
+    except ValueError:
+        pass
+    try:
+        dt = parsedate_to_datetime(s)
+    except (TypeError, ValueError):
+        return 0.0
+    if dt is None:
+        return 0.0
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    ref = now or datetime.now(timezone.utc)
+    return max((dt - ref).total_seconds(), 0.0)
+
+
+class _FredRateLimited(RuntimeError):
+    def __init__(self, msg: str, retry_after: float = 0.0):
+        super().__init__(msg)
+        self.retry_after = retry_after
+
+
+def _sanitize(msg: str, api_key: str = "") -> str:
+    return msg.replace(api_key, "***") if api_key else msg
+
+
+def _fred_api_df(sid: str, api_key: str) -> pd.DataFrame:
+    """官方 API 取全量时序并校验。HTTP 非 200、错误体、空 observations 均抛错。
+
+    异常文案只报 HTTP 状态/异常类型名，绝不带原始 URL 或 params——
+    requests/urllib3 的异常消息可能含带 api_key 的完整 URL。
+    """
+    try:
+        r = session().get(FRED_API_URL, params={
+            "series_id": sid, "api_key": api_key, "file_type": "json"}, timeout=60)
+    except Exception as e:  # noqa: BLE001
+        raise RuntimeError(f"FRED API 请求失败（series={sid}）：{type(e).__name__}") from None
+    if r.status_code == 429:
+        ra = _parse_retry_after(r.headers.get("Retry-After"))
+        # 不在此截断：真实 Retry-After 交给 _fetch_fred_series 按等待预算判定延后。
+        raise _FredRateLimited(f"FRED API 限流 429（series={sid}，Retry-After={ra:g}s）", retry_after=ra)
+    if r.status_code != 200:
+        raise RuntimeError(f"FRED API HTTP {r.status_code}（series={sid}）")
+    try:
+        payload = r.json()
+    except Exception as e:  # noqa: BLE001
+        raise RuntimeError(f"FRED API 响应非 JSON（series={sid}）：{type(e).__name__}") from e
+    obs = payload.get("observations") if isinstance(payload, dict) else None
+    if not obs:
+        err = (payload.get("error_message") if isinstance(payload, dict) else None) or "空 observations"
+        raise RuntimeError(_sanitize(f"FRED API 无数据（series={sid}）：{err}", api_key))
+    df = pd.DataFrame([{"date": o.get("date"), "value": o.get("value")} for o in obs])
+    return validate_fred_frame(df)
+
+
+def _fred_csv_df(sid: str) -> pd.DataFrame:
+    txt = curl_text(f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={sid}",
+                    timeout=60, retries=1, sleep=0)
+    return parse_fred_csv(txt)
+
+
+def _fetch_fred_series(sid: str, api_key: str) -> pd.DataFrame:
+    """有限轮次退避重试：每轮按 API（有密钥时）→ CSV 顺序试，内容校验通过才返回。
+
+    429 时必须遵守 Retry-After：下一轮 API 重试前至少睡满该时长；若所需等待
+    超过本轮剩余等待预算（_FRED_WAIT_BUDGET），立即中止本轮并明确报「延后」，
+    由台账记 stale/fail、下一轮运行再试——不提前重试 API，也不在本轮长睡。
+    CSV 是另一公开端点，限流轮次内仍可试一次作回退。
+    """
+    errors: list[str] = []
+    waited = 0.0
+    must_wait = 0.0  # 上一轮 429 的 Retry-After，下轮尝试 API 前必须睡满
+    for attempt in range(_FRED_ATTEMPTS):
+        if attempt > 0:
+            need = max(must_wait, _FRED_BACKOFF[min(attempt - 1, len(_FRED_BACKOFF) - 1)])
+            if need > _FRED_WAIT_BUDGET - waited:
+                raise RuntimeError(_sanitize(
+                    f"FRED API 限流 429 需等待 {need:g}s，超过本轮等待预算 "
+                    f"{_FRED_WAIT_BUDGET:g}s，延后至下一轮重试（series={sid}）", api_key))
+            time.sleep(need)
+            waited += need
+            must_wait = 0.0
+        errs_this_round: list[str] = []
+        if api_key:
+            try:
+                return _fred_api_df(sid, api_key)
+            except _FredRateLimited as e:
+                errs_this_round.append(f"API：{_sanitize(str(e), api_key)}")
+                must_wait = e.retry_after
+            except Exception as e:  # noqa: BLE001
+                errs_this_round.append(f"API：{_sanitize(str(e), api_key)}")
+        try:
+            return _fred_csv_df(sid)
+        except Exception as e:  # noqa: BLE001
+            errs_this_round.append(f"CSV：{_sanitize(str(e), api_key)}")
+        errors = errs_this_round
+    raise RuntimeError("；".join(errors) if errors else "FRED 抓取失败")
+
+
+def _check_not_truncated(sid: str, df: pd.DataFrame, p: Path) -> None:
+    """防截短：新数据行数或末日不劣于现有缓存才允许覆盖（全量时序接口应单调增长）。"""
+    if not p.exists():
+        return
+    try:
+        old = pd.read_csv(p)
+    except Exception:
+        return  # 缓存本身已损坏，无可保护对象；由校验通过的新数据覆盖
+    if len(old) >= 2 and len(df) < len(old):
+        raise RuntimeError(f"返回数据退化（series={sid}，新 {len(df)} 行 < 旧 {len(old)} 行），保留旧缓存")
+    if len(old) >= 1 and str(df["date"].iloc[-1]) < str(old["date"].iloc[-1]):
+        raise RuntimeError(f"返回数据末日倒退（series={sid}，新 {df['date'].iloc[-1]} < 旧 {old['date'].iloc[-1]}），保留旧缓存")
+
+
 def fetch_fred(L: Ledger) -> None:
     out = RAW / "fred"
     out.mkdir(parents=True, exist_ok=True)
+    api_key = os.environ.get("FRED_API_KEY", "").strip()
+    log("  FRED 通道：官方 API（已配置 FRED_API_KEY）" if api_key
+        else "  FRED 通道：fredgraph CSV（未配置 FRED_API_KEY，仅兼容路径）")
     for sid in FRED_IDS:
         key = f"fred:{sid}"
         p = out / f"{sid}.csv"
@@ -44,22 +182,20 @@ def fetch_fred(L: Ledger) -> None:
             L.skip(key, p, why)
             continue
         try:
-            txt = curl_text(f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={sid}",
-                            timeout=60, retries=4, sleep=2.5)
-            df = parse_fred_csv(txt)
-            if df.empty:
-                raise RuntimeError("返回空表")
+            df = _fetch_fred_series(sid, api_key)
+            _check_not_truncated(sid, df, p)
             save_text(p, df.to_csv(index=False))
             msg = f"{len(df)} 行  最新 {df['date'].iloc[-1]} = {df['value'].iloc[-1]:g}"
             log(f"  FRED {sid:18s} {msg}")
             L.ok(key, p, msg)
         except Exception as e:  # noqa: BLE001
+            msg = _sanitize(str(e), api_key)
             if p.exists():
-                log(f"  FRED {sid:18s} 抓取失败，沿用旧缓存（{e}）")
-                L.stale(key, p, str(e))
+                log(f"  FRED {sid:18s} 抓取失败，沿用旧缓存（{msg}）")
+                L.stale(key, p, msg)
             else:
-                log(f"  FRED {sid:18s} 抓取失败且无缓存：{e}")
-                L.fail(key, str(e))
+                log(f"  FRED {sid:18s} 抓取失败且无缓存：{msg}")
+                L.fail(key, msg)
         time.sleep(0.8)  # 串行节流，防限流
 
 

@@ -73,6 +73,10 @@ jobs:
           pip install -r requirements.txt
 
       - name: 抓数 → 计算 → 出页面
+        env:
+          # 可选密钥：未配置时为空字符串，FRED 只走公开 CSV 兼容路径；
+          # 配置后优先官方 API。仅经 env 注入，不落日志/产物。
+          FRED_API_KEY: ${{ secrets.FRED_API_KEY }}
         run: |
           if [ "${{ inputs.force }}" = "true" ]; then
             python scripts/run_daily.py --force

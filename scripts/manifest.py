@@ -145,6 +145,23 @@ class Ledger:
             return True, "本地无文件"
 
         rec = self.previous.get(key) or {}
+        if key.startswith("fred:"):
+            # FRED 专用语义：TTL 按最近一次成功（last_success）算，不按尝试时间。
+            # 2026-12-21 失败推进 last_attempt 后，12/23 台账里月频 5 项 +
+            # 周频 NFCI/WALCL 已变 skip，若仍按 last_attempt 判会继续被 TTL
+            # 跳过数日、异常被抹掉。改按成功时间：距上次成功满 TTL 才可跳过；
+            # 上轮 stale/fail 无条件重试；成功后 last_success 刷新、节奏恢复。
+            # last_attempt 仍如实记录每次尝试（见 _put），仅不参与 FRED 的 TTL。
+            # 其他源（Yahoo 等）保持原有按 last_attempt 的行为，不受此分支影响。
+            if rec.get("status") in ("stale", "fail"):
+                return True, "上次抓取失败/降级，本轮重试"
+            succ = _parse(rec.get("last_success", ""))
+            if succ is not None:
+                age_s = (now_utc() - succ).total_seconds() / 86400
+                if age_s >= ttl:
+                    return True, f"距上次成功 {age_s:.1f} 天 ≥ {FREQ_LABEL.get(freq, freq)} TTL {ttl:g} 天"
+                return False, f"距上次成功 {age_s:.1f} 天，TTL 内不重抓"
+            # 从未成功过：落到下面按 last_attempt/无台账的原判据。
         ts = _parse(rec.get("last_attempt", ""))
         if ts is None:
             # 没有台账：本地用 mtime 兜底；CI 里 mtime 已被 checkout/cache 刷成现在，
@@ -184,6 +201,8 @@ class Ledger:
         )
         # last_attempt 只在真的发了请求时推进。跳过和手工维护都不推进 ——
         # 否则每次 skip 都把时间戳刷新，TTL 永远到不了，就再也不会抓了。
+        # 降级/失败如实推进 last_attempt 供审计；FRED 的 TTL 改看 last_success
+        # （见 due()），故失败不会把 FRED 推入下个 TTL 周期，但其他源行为不变。
         item["last_attempt"] = now if attempted else prev.get("last_attempt")
         # 只有拿到数据才推进 last_success（跳过不算新的成功，也不算失败）
         item["last_success"] = now if ok else prev.get("last_success")

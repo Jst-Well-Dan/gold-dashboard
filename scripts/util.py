@@ -161,12 +161,50 @@ def days_ago(n: int) -> str:
     return (date.today() - timedelta(days=n)).isoformat()
 
 
-def parse_fred_csv(text: str) -> pd.DataFrame:
-    """FRED fredgraph.csv：表头 observation_date,SERIES；缺失值为 '.'。"""
-    df = pd.read_csv(io.StringIO(text))
+def validate_fred_frame(df: pd.DataFrame) -> pd.DataFrame:
+    """校验并规范化 FRED 时序帧：两列 date/value，日期合法、值有限、严格递增。
+
+    拒绝页 HTML、错误页、空数据、坏日期、无法解析的值都会在这里被拦下，
+    调用方据此走降级/失败路径，绝不拿坏数据覆盖有效缓存。
+    """
+    if df is None or len(df.columns) != 2:
+        raise ValueError(f"FRED 数据列数异常：期望 2 列，实际 {0 if df is None else len(df.columns)} 列（疑似拒绝页/错误页）")
+    df = df.copy()
     df.columns = ["date", "value"]
-    df["value"] = pd.to_numeric(df["value"].replace(".", ""), errors="coerce")
-    return df.dropna(subset=["value"])
+    df["value"] = pd.to_numeric(df["value"].astype(str).str.strip().replace(".", ""), errors="coerce")
+    dates = pd.to_datetime(df["date"], errors="coerce")
+    if dates.isna().any():
+        raise ValueError("FRED 数据含无法解析的日期")
+    df["date"] = dates
+    df = df.dropna(subset=["value"])
+    if df.empty:
+        raise ValueError("FRED 数据无有效数据行（全为缺失值或空表）")
+    df = df.sort_values("date").drop_duplicates("date", keep="last")
+    if not df["date"].is_monotonic_increasing or df["date"].duplicated().any():
+        raise ValueError("FRED 数据日期不合法（非严格递增）")
+    df["date"] = df["date"].dt.strftime("%Y-%m-%d")
+    return df.reset_index(drop=True)
+
+
+def parse_fred_csv(text: str) -> pd.DataFrame:
+    """FRED fredgraph.csv：表头 observation_date,SERIES；缺失值为 '.'。
+
+    2026-12-21 事故根因：Cloudflare 拒绝页是单列 HTML 文本，旧实现直接
+    赋 df.columns=["date","value"] 抛 Length mismatch，且 curl 层把拒绝页
+    当成功响应返回。这里先识别空响应与 HTML 拒绝页，再走 validate。
+    """
+    if text is None or not str(text).strip():
+        raise ValueError("FRED 返回空响应")
+    if str(text).lstrip().startswith("<"):
+        raise ValueError("FRED 返回拒绝页/HTML 而非 CSV 数据")
+    try:
+        df = pd.read_csv(io.StringIO(text))
+    except Exception as e:  # noqa: BLE001
+        raise ValueError(f"FRED CSV 解析失败：{e}") from e
+    if len(df.columns) != 2 or str(df.columns[0]).strip().lower() not in ("observation_date", "date"):
+        raise ValueError(
+            f"FRED CSV 表头异常：{list(df.columns)}（疑似拒绝页/错误页）")
+    return validate_fred_frame(df)
 
 
 def fred_url(series_id: str, start: str | None = None) -> str:

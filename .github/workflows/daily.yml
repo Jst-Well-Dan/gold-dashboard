@@ -1,6 +1,7 @@
 name: 更新看板
 
-# 每次运行：抓数 → 计算 → 生成 docs/index.html 与 docs/status.html → 提交数据 → 发布到 GitHub Pages
+# 每次运行：抓数 → 计算 → 生成 docs/index.html、docs/status.html 与 docs/status.json
+# → 发布前硬校验（validate_publish，失败即停、不提交不发布）→ 提交数据 → 发布到 GitHub Pages
 #
 # 持久层的分工：
 #   data/raw/ + data/fetch_manifest.json + data/board.json  → **提交进仓库**
@@ -83,6 +84,13 @@ jobs:
           else
             python scripts/run_daily.py
           fi
+
+      # 发布前硬校验：run_daily 内部已做同一次校验，这里显式再拦一道在
+      # 「提交数据 / 打包发布」之前——任一失败（文件不可解析、来源不完整、
+      # 时间与本轮构建/页面不一致、含敏感信息）后续步骤不执行。
+      # 分源部分失败不在拦截范围内：照常发布，页面与 status.json 如实告警。
+      - name: 发布前硬校验
+        run: python scripts/validate_publish.py
 
       # 数据入库。注意这里提交的路径与下面 on.push.paths 里的任何一项都不重叠，
       # 所以这次提交不会反过来触发一次运行（避免自我触发的死循环）。

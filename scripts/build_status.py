@@ -225,6 +225,12 @@ def _row(key: str, item: dict, meta: dict, now: datetime) -> str:
     message = item.get("message") or ""
     if status == "skip":
         message = message or "未到 TTL，跳过"
+    elif status == "stale":
+        # 台账 message 内嵌原始错误（可能含 URL/路径/IP），状态页改用固定脱敏口径，
+        # 与 status.json 的 reason 同源（build_status_json.classify）。
+        message = "本轮抓取失败，沿用旧缓存"
+    elif status == "fail":
+        message = "本轮抓取失败且无可用缓存"
 
     return f"""      <tr>
         <td><span class="badge s-{status}"><i></i>{STATUS_LABEL.get(status, status)}</span></td>
@@ -337,6 +343,12 @@ def build() -> Path:
     out = DOCS / "status.html"
     out.write_text(html_out, encoding="utf-8")
     log(f"  → docs/status.html（{round(out.stat().st_size / 1024)} KB）")
+
+    # 与页面同批生成机器可读的 docs/status.json（同一 now、同批发布，根路径 /status.json）。
+    # 生成失败直接抛错由门禁拦截——绝不沿用旧文件（write_status_json 先删旧文件）。
+    import build_status_json
+
+    build_status_json.write_status_json(now=now)
     return out
 
 

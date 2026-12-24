@@ -69,8 +69,10 @@ scripts/
   manifest.py      抓取台账：TTL 分档、状态记录 → data/fetch_manifest.json
   compute.py       派生指标（同比/分位/回撤/财政压力/溢价…）→ data/board.json
   build_board.py   内联 CSS/JS/ECharts → docs/index.html
-  build_status.py  台账 + 实际文件 → docs/status.html（每个接口的运行状态）
-  run_daily.py     一键管线
+  build_status.py  台账 + 实际文件 → docs/status.html（每个接口的运行状态），并同批生成 docs/status.json
+  build_status_json.py  台账 + 磁盘文件 + board.json → docs/status.json（机器可读状态，字段约定见「数据状态」节）
+  validate_publish.py  发布前硬校验：本轮文件可解析/来源完整/时间与构建和页面一致/无敏感信息，不通过不发布
+  run_daily.py     一键管线（构建后自动跑发布前硬校验）
 web/
   template.html    页面骨架
   status_template.html  状态页骨架
@@ -87,6 +89,7 @@ data/
   board.json       前端消费的唯一数据文件（**进仓库**：每天一次的 delta 只有几 KB）
 docs/index.html    单文件看板（构建产物，**不进仓库**，由 Actions 发布为 Pages artifact）
 docs/status.html   数据状态页（构建产物，同上）
+docs/status.json   机器可读状态（构建产物，同上，与页面同批构建发布，根路径 /status.json）
 requirements.txt   运行依赖
 ```
 
@@ -97,8 +100,9 @@ requirements.txt   运行依赖
 | 1 | `python scripts/fetch.py` | 按台账 TTL 抓数据源落盘 CSV，并写 `data/fetch_manifest.json` |
 | 2 | `python scripts/compute.py` | 算派生量 + 卡片数据 + 图数据，并给每个板块排图序 |
 | 3 | `python scripts/build_board.py` | 拼成单文件 HTML |
-| 4 | `python scripts/build_status.py` | 台账 + 磁盘文件 → `docs/status.html` |
-| 5 | `python scripts/run_daily.py` | 1→4 串起来（`--force` 无视 TTL，`--rebuild` 不联网） |
+| 4 | `python scripts/build_status.py` | 台账 + 磁盘文件 → `docs/status.html` + `docs/status.json` |
+| 5 | `python scripts/validate_publish.py` | 发布前硬校验（`run_daily` 构建后自动执行；失败退出码 1 且删 `docs/status.json`） |
+| 6 | `python scripts/run_daily.py` | 1→5 串起来（`--force` 无视 TTL，`--rebuild` 不联网） |
 
 ## 自动更新（GitHub Actions）
 
@@ -112,7 +116,7 @@ requirements.txt   运行依赖
 
 流程分两个 job：
 
-1. **build**：抓数 → 计算 → 生成 `docs/` → 打包成 Pages artifact
+1. **build**：抓数 → 计算 → 生成 `docs/`（含 `status.json`）→ 发布前硬校验 → 打包成 Pages artifact
 2. **deploy**：把 artifact 发布到 GitHub Pages
 
 **构建产物一律不进仓库**：`docs/`（1.6 MB 单文件，每天整篇重排、delta 压不动）在 `.gitignore` 里，
@@ -175,6 +179,35 @@ WGC 三个接口的官网更新节奏本来就是周，单独覆盖成 7 天。�
 
 顶部是本次运行的统计卡与一句话结论。数据日期与数值都是渲染时现读文件得到的，
 不是抄台账，所以表格里的「数据」永远等于磁盘上的真实内容。
+
+### status.json（机器可读，同批发布于根路径 `/status.json`）
+
+与 `status.html` 同批构建、同一时刻（`generated_at`，显式时区 `+08:00`），字段约定：
+
+| 字段 | 口径 |
+|---|---|
+| `generated_at` / `generated_at_utc` | 本轮构建时间；后者为同一时刻的 UTC 口径 |
+| `page_date` / `hero_gold_date` / `data_date` | 页面数据日，恒等于 `board.json` 的 `hero.gold.date` |
+| `board_generated_at_utc` / `manifest_run_at` | 本轮 `board.json` / 台账运行时刻（带时区），供门禁比对同一轮构建 |
+| `overall_status` | `ok` / `degraded` / `partial_failure`；有失败/降级/未知源时绝不为 `ok`，`all_ok` 同步为 `false` |
+| `counts` / `fetch_counts` | 按有效状态 / 台账原始状态的计数 |
+| `warnings[]` | 降级/失败/未知源清单 `{key, status, reason}` |
+| `sources[]` | `registry()` 全量接口（当前 41 个，含全部 FRED 各项）：`key/label/group/freq/freq_label/ttl_days`、`status`（有效状态）/`status_label`/`fetch_status`（台账原始状态）、`latest_data_date`（磁盘文件最后一条数据的日期）、`last_attempt`/`last_success`、`rows`、`reason`（脱敏原因） |
+
+有效状态分类（不能用 `skip` 或页面日期掩盖失败）：`ok` 本轮成功且文件可读；
+`cached` skip 且有可核实历史成功与数据文件（合法缓存）；
+`not_due_low_frequency` 月/季/年频 skip 且未到 TTL（低频未到期）；
+`degraded` 本轮失败沿用旧缓存；`failed` 本轮失败无可用缓存；`manual` 手工维护；
+`unknown` 无台账/无历史成功/文件缺失不可读。`reason` 一律为状态派生的固定文案，
+不拷贝台账原始错误——只含安全字段，不出现凭据、IP、本机路径、URL 或原始错误（`status.html` 的降级/失败行同口径）。
+分源部分失败照常发布：页面与 `status.json` 如实标 `partial_failure` 并告警，不报全绿。
+
+### 发布前硬校验（validate_publish）
+
+`run_daily.py` 构建后与 workflow「提交数据变化」之前各跑一次 `python scripts/validate_publish.py`：
+本轮 `docs/index.html`/`status.html`/`status.json` 必须可解析、`sources` 与登记表全量一致（每源状态/数据日与台账+磁盘重算比对）、
+`generated_at` 显式时区且与 `board.json` 同一轮（30 分钟窗）、页面数据日与 `hero.gold.date` 一致、无敏感信息模式。
+任一失败 → 退出码 1、后续提交/发布不执行，并删除 `docs/status.json`，绝不沿用旧文件冒充本轮。
 
 ## 交互说明
 

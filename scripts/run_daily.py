@@ -17,6 +17,7 @@ import build_board  # noqa: E402
 import build_status  # noqa: E402
 import compute  # noqa: E402
 import fetch  # noqa: E402
+import validate_publish  # noqa: E402
 from util import DOCS, log  # noqa: E402
 
 
@@ -34,7 +35,12 @@ def main() -> None:
     build_board.build()
     build_status.build()
 
-    log(f"完成，用时 {time.time() - t0:.1f}s → docs/index.html + docs/status.html")
+    # 发布前硬校验（失败抛 SystemExit(1) 并删 docs/status.json）：
+    # 本轮文件须可解析、来源完整、时间与本次构建/页面一致、无敏感信息。
+    # 分源部分失败不是硬错误——照常发布、页面与 status.json 如实告警，不误报全绿。
+    validate_publish.gate()
+
+    log(f"完成，用时 {time.time() - t0:.1f}s → docs/index.html + docs/status.html + docs/status.json")
 
     if warnings:
         bar = "=" * 64
